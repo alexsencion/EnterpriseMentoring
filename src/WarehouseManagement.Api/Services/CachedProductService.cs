@@ -48,7 +48,6 @@ public class CachedProductService : IProductService
                 var cached = JsonSerializer.Deserialize<PagedResult<ProductDto>>(json);
                 if (cached is not null)
                 {
-                    Console.WriteLine("CACHE HIT!");
                     return cached;
                 }
             }
@@ -69,7 +68,6 @@ public class CachedProductService : IProductService
             {
                 AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(5)
             }, cancellationToken);
-            Console.WriteLine("CACHE SET.");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -102,7 +100,7 @@ public class CachedProductService : IProductService
             if (versionBytes is not null) 
             {
                 version = Encoding.UTF8.GetString(versionBytes);
-                Console.WriteLine($"RAW REDIS JSON: {versionBytes}");
+                _logger.LogDebug("Read product cache version {CacheVersion} from key {VersionKey}", version, VersionKey);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
