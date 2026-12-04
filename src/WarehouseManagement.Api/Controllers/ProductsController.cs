@@ -11,14 +11,13 @@ namespace WarehouseManagement.Api.Controllers
     [ApiController]
     public class ProductsController : ControllerBase
     {
-        private readonly ProductService _service;
+        private readonly IProductService _service;
         private readonly ILogger<ProductsController> _logger;
 
-        public ProductsController(ProductService service, ILogger<ProductsController> logger)
+        public ProductsController(IProductService service, ILogger<ProductsController> logger)
         {
             _service = service;
             _logger = logger;
-
         }
 
         [HttpGet]
@@ -33,21 +32,21 @@ namespace WarehouseManagement.Api.Controllers
         [ProducesResponseType(StatusCodes.Status200OK)]
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
         [ProducesResponseType(StatusCodes.Status404NotFound)]
-        public async Task<ActionResult<ProductStockResponse>> IncreaseStock(int productId, ProductStockRequest request)
+        public async Task<ActionResult<Result<ProductStockResponse>>> IncreaseStock(int productId, ProductStockRequest request, CancellationToken cancellationToken = default)
         {
-            try
-            {
-                return await _service.IncreaseStockAsync(productId, request);
-            }
-            catch (NullReferenceException)
-            {
-                _logger.LogWarning("User tries to add stock to a non-existant product.");
-                return NotFound();
-            }
-            catch (ArgumentException)
+            var result = await _service.IncreaseStockAsync(productId, request, cancellationToken);
+            
+            if (result.StatusCode == 400)
             {
                 return BadRequest();
             }
+
+            if (result.StatusCode == 404)
+            {
+                return NotFound();
+            }
+
+            return result;
         }
 
         [HttpPost("{productId:int}/adjust")]

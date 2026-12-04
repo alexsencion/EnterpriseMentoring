@@ -2,6 +2,7 @@ using System;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Distributed;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Moq;
@@ -16,10 +17,12 @@ public class ProductServiceTests
 {
     private SqliteConnection _connection = null!;
     private readonly Mock<ILogger<ProductService>> _loggerMock;
+    private readonly Mock<ILogger<CachedProductService>> _cachedloggerMock;
     
     public ProductServiceTests()
     {
         _loggerMock = new Mock<ILogger<ProductService>>();
+        _cachedloggerMock = new Mock<ILogger<CachedProductService>>();
     }
 
     [Fact]
@@ -50,10 +53,13 @@ public class ProductServiceTests
         var service = new ProductService(context, _loggerMock.Object);
 
         // Act
+        CancellationToken cancellationToken = default;
+
+
         await service.IncreaseStockAsync(1, new ProductStockRequest
         {
             StockQuantity = 5
-        });
+        }, cancellationToken);
 
         var product = await context.Products.FindAsync(1);
 
@@ -90,10 +96,13 @@ public class ProductServiceTests
         var service = new ProductService(context, _loggerMock.Object);
 
         // Act
+        CancellationToken cancellationToken = default;
+
+
         var exception = await Assert.ThrowsAsync<ArgumentException>(async () => await service.IncreaseStockAsync(2, new ProductStockRequest
         {
             StockQuantity = -5
-        }));
+        }, cancellationToken));
 
         // Assert
         Assert.Contains("The quantity must be greater than zero", exception.Message);
@@ -117,10 +126,12 @@ public class ProductServiceTests
         var service = new ProductService(context, _loggerMock.Object);
 
         // Act
+        CancellationToken cancellationToken = default;
+
         var exception = await Assert.ThrowsAsync<NullReferenceException>(async () => await service.IncreaseStockAsync(2, new ProductStockRequest
         {
             StockQuantity = 3
-        }));
+        }, cancellationToken));
 
         // Assert
         Assert.Contains("The product doesn't exist", exception.Message);
@@ -413,5 +424,150 @@ public class ProductServiceTests
         var finalProduct = await verifyContext.Products.FindAsync(1);
 
         Assert.Equal(5, finalProduct?.StockQuantity);
+    }
+
+    [Fact]
+    public async Task GetAllAsync_WhenCacheReadThrows_FallsBackToDatabaseAndReturnsData()
+    {
+         // Arrange
+        _connection = new SqliteConnection("DataSource=:memory:");
+        await _connection.OpenAsync();
+
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseSqlite(_connection)
+            .Options;
+
+        using var context = new ApplicationDbContext(options);
+
+        await context.Database.EnsureCreatedAsync();
+        await context.Products.AddAsync(new Product
+        {
+            Id = 1,
+            Name = "Barcode Scanner",
+            Sku = "SCN-001",
+            StockQuantity = 25
+        });
+        await context.SaveChangesAsync();
+
+        var cacheMock = new Mock<IDistributedCache>();
+        cacheMock
+            .Setup(c => c.GetAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("Redis connection refused"));
+
+        var innerService = new ProductService(context, _loggerMock.Object);
+        var service = new CachedProductService(innerService, cacheMock.Object, _cachedloggerMock.Object);
+        var query = new ProductQueryParameters { PageNumber = 1, PageSize = 10 };
+
+        // Act
+        var result = await service.GetAllAsync(query, CancellationToken.None);
+
+        // Assert
+        Assert.NotNull(result);
+        Assert.Equal(1, result.TotalCount);
+        Assert.Single(result.Data);
+        Assert.Equal("Barcode Scanner", result.Data.First().Name);
+
+        _cachedloggerMock.Verify(
+            l => l.Log(
+                LogLevel.Warning,
+                It.IsAny<EventId>(),
+                It.Is<It.IsAnyType>((v, _) => v.ToString()!.Contains("Cache read failed", StringComparison.OrdinalIgnoreCase)),
+                It.IsAny<Exception>(),
+                It.IsAny<Func<It.IsAnyType, Exception?, string>>()),
+            Times.AtLeastOnce);
+    }
+
+    [Fact]
+    public async Task GetAllAsync_WhenCacheWriteThrows_StillReturnsDatabaseResult()
+    {
+        // Arrange
+        _connection = new SqliteConnection("DataSource=:memory:");
+        await _connection.OpenAsync();
+
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseSqlite(_connection)
+            .Options;
+
+        using var context = new ApplicationDbContext(options);
+
+        await context.Database.EnsureCreatedAsync();
+        await context.Products.AddAsync(new Product
+        {
+            Id = 1,
+            Name = "Thermal Label",
+            Sku = "LBL-001",
+            StockQuantity = 100
+        });
+        await context.SaveChangesAsync();
+
+        var cacheMock = new Mock<IDistributedCache>();
+        cacheMock
+            .Setup(c => c.GetAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((byte[]?)null);
+        
+        cacheMock
+            .Setup(c => c.SetAsync(
+                It.IsAny<string>(),
+                It.IsAny<byte[]>(),
+                It.IsAny<DistributedCacheEntryOptions>(),
+                It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new TimeoutException("Redis write timed out"));
+        
+        var innerService = new ProductService(context, _loggerMock.Object);
+        var service = new CachedProductService(innerService, cacheMock.Object, _cachedloggerMock.Object);
+        var query = new ProductQueryParameters { PageNumber = 1, PageSize = 10 };
+
+        // Act
+        var result = await service.GetAllAsync(query, CancellationToken.None);
+
+        // Assert
+        Assert.NotNull(result);
+        Assert.Equal(1, result.TotalCount);
+        Assert.Equal("Thermal Label", result.Data.First().Name);
+    }
+
+    [Fact]
+    public async Task AdjustStockAsync_WhenCacheInvalidationThrows_StillSucceedsAndUpdatesStock()
+    {
+        // Arrange
+        _connection = new SqliteConnection("DataSource=:memory:");
+        await _connection.OpenAsync();
+
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseSqlite(_connection)
+            .Options;
+
+        using var context = new ApplicationDbContext(options);
+
+        await context.Database.EnsureCreatedAsync();
+        await context.Products.AddAsync(new Product
+        {
+            Id = 1,
+            Name = "Pallet Jack",
+            Sku = "PJ-001",
+            StockQuantity = 10
+        });
+        await context.SaveChangesAsync();
+
+        var cacheMock = new Mock<IDistributedCache>();
+        cacheMock
+            .Setup(c => c.GetAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("Redis unavailable during invalidation"));
+
+        var innerService = new ProductService(context, _loggerMock.Object);
+        var service = new CachedProductService(innerService, cacheMock.Object, _cachedloggerMock.Object);
+
+        // Act
+        var result = await service.AdjustStockAsync(
+            1,
+            new AdjustStockRequest { Quantity = 5, Reason = "Restocked" },
+            CancellationToken.None);
+
+        // Assert
+        Assert.True(result.IsSuccess);
+        Assert.Equal(15, result.Value?.NewStockQuantity);
+
+        var updatedProduct = await context.Products.FindAsync(1);
+        Assert.Equal(15, updatedProduct?.StockQuantity);
     }
 }

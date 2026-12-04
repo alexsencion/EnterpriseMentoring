@@ -9,7 +9,7 @@ using WarehouseManagement.Api.DTOs;
 
 namespace WarehouseManagement.Api.Services;
 
-public class ProductService
+public class ProductService : IProductService
 {
     private readonly ApplicationDbContext _context;
     private readonly ILogger<ProductService> _logger;
@@ -56,7 +56,7 @@ public class ProductService
         return new PagedResult<ProductDto>(response, totalCount, totalPages, pageNumber, pageSize);
     }
 
-    public async Task<ProductStockResponse> IncreaseStockAsync(int productId, ProductStockRequest request)
+    public async Task<Result<ProductStockResponse>> IncreaseStockAsync(int productId, ProductStockRequest request, CancellationToken cancellationToken)
     {
         var product = await _context.Products.FirstOrDefaultAsync(p => p.Id == productId) ?? throw new NullReferenceException("The product doesn't exist");
         
@@ -64,14 +64,13 @@ public class ProductService
             throw new ArgumentException("The quantity must be greater than zero");
 
         product.StockQuantity += request.StockQuantity;
-        await _context.SaveChangesAsync();
+        await _context.SaveChangesAsync(cancellationToken);
 
         _logger.LogInformation("Stock successfully added");
-        return new ProductStockResponse
+        return Result<ProductStockResponse>.Success(new ProductStockResponse
         {
             NewStockQuantity = product.StockQuantity
-        };
-        
+        });
     }
 
     public async Task<Result<ProductStockResponse>> AdjustStockAsync(int id, AdjustStockRequest request, CancellationToken cancellationToken)
